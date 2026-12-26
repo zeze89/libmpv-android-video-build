@@ -1,0 +1,67 @@
+diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
+index 2146490..acc579a 100644
+--- a/libavcodec/mediacodecdec.c
++++ b/libavcodec/mediacodecdec.c
+@@ -56,6 +56,10 @@ typedef struct MediaCodecH264DecContext {
+     int amlogic_mpeg2_api23_workaround;
+ 
+     int use_ndk_codec;
++
++    /* Dolby Vision profile and level from the container (0: plain HEVC). */
++    int dovi_profile;
++    int dovi_level;
+ } MediaCodecH264DecContext;
+ 
+ static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
+@@ -349,6 +353,25 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+         ret = hevc_set_extradata(avctx, format);
+         if (ret < 0)
+             goto done;
++
++        /* Hand the untouched stream (base layer + RPU) to the platform's
++         * Dolby Vision decoder. MediaCodecInfo.CodecProfileLevel:
++         * DolbyVisionProfileDvheStn, DvheDtb, DvheSt; level N is 1 << (N - 1). */
++        if (s->dovi_profile) {
++            int profile = s->dovi_profile == 5 ? 0x20 :
++                          s->dovi_profile == 7 ? 0x80 :
++                          s->dovi_profile == 8 ? 0x100 : 0;
++            if (!profile) {
++                av_log(avctx, AV_LOG_ERROR, "Unsupported Dolby Vision profile %d\n",
++                       s->dovi_profile);
++                ret = AVERROR(ENOSYS);
++                goto done;
++            }
++            codec_mime = "video/dolby-vision";
++            ff_AMediaFormat_setInt32(format, "profile", profile);
++            if (s->dovi_level)
++                ff_AMediaFormat_setInt32(format, "level", 1 << (s->dovi_level - 1));
++        }
+         break;
+ #endif
+ #if CONFIG_MPEG2_MEDIACODEC_DECODER
+@@ -552,6 +575,10 @@ static const AVOption ff_mediacodec_vdec_options[] = {
+                      OFFSET(delay_flush), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VD },
+     { "ndk_codec", "Use MediaCodec from NDK",
+                    OFFSET(use_ndk_codec), AV_OPT_TYPE_BOOL, {.i64 = -1}, -1, 1, VD },
++    { "dovi_profile", "Decode HEVC as this Dolby Vision profile (0: off)",
++                      OFFSET(dovi_profile), AV_OPT_TYPE_INT, {.i64 = 0}, 0, 10, VD },
++    { "dovi_level", "Dolby Vision level (0: unknown)",
++                    OFFSET(dovi_level), AV_OPT_TYPE_INT, {.i64 = 0}, 0, 13, VD },
+     { NULL }
+ };
+ 
+diff --git a/libavcodec/mediacodecdec_common.c b/libavcodec/mediacodecdec_common.c
+index 03bee11..b2f871a 100644
+--- a/libavcodec/mediacodecdec_common.c
++++ b/libavcodec/mediacodecdec_common.c
+@@ -609,6 +609,10 @@ int ff_mediacodec_dec_init(AVCodecContext *avctx, MediaCodecDecContext *s,
+     if (profile < 0) {
+         av_log(avctx, AV_LOG_WARNING, "Unsupported or unknown profile\n");
+     }
++    /* A Dolby Vision decoder lists Dolby Vision profiles, not HEVC ones. */
++    if (!strcmp(mime, "video/dolby-vision") &&
++        !ff_AMediaFormat_getInt32(format, "profile", &profile))
++        profile = -1;
+ 
+     s->codec_name = ff_AMediaCodecList_getCodecNameByType(mime, profile, 0, avctx);
+     if (!s->codec_name) {
