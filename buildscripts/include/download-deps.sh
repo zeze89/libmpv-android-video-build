@@ -7,7 +7,12 @@
 mkdir -p deps && cd deps
 
 # mbedtls
-[ ! -d mbedtls ] && git clone --depth 1 --branch v$v_mbedtls https://github.com/Mbed-TLS/mbedtls.git mbedtls
+# Release archive: the git tag lacks the framework submodule and generated files.
+if [ ! -d mbedtls ]; then
+	$WGET https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-${v_mbedtls}/mbedtls-${v_mbedtls}.tar.bz2
+	echo "${v_mbedtls_sha256}  mbedtls-${v_mbedtls}.tar.bz2" | sha256sum -c -
+	tar -xf mbedtls-${v_mbedtls}.tar.bz2 && mv mbedtls-${v_mbedtls} mbedtls && rm mbedtls-${v_mbedtls}.tar.bz2
+fi
 
 # dav1d
 [ ! -d dav1d ] && git clone --depth 1 --branch $v_dav1d https://code.videolan.org/videolan/dav1d.git dav1d
