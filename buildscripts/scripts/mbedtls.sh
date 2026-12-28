@@ -20,5 +20,8 @@ python3 scripts/config.py unset MBEDTLS_SSL_PROTO_TLS1_3
 python3 scripts/config.py set MBEDTLS_THREADING_C
 python3 scripts/config.py set MBEDTLS_THREADING_PTHREAD
 
-make CFLAGS=-fPIC CXXFLAGS=-fPIC -j$cores no_test
-make CFLAGS=-fPIC CXXFLAGS=-fPIC DESTDIR="$prefix_dir" install
+# Library only: the sample programs ask for -lpthread, which bionic lacks.
+make CFLAGS=-fPIC CXXFLAGS=-fPIC -j$cores lib
+mkdir -p "$prefix_dir/include" "$prefix_dir/lib"
+cp -rp include/mbedtls include/psa "$prefix_dir/include"
+cp -p library/libmbedtls.a library/libmbedx509.a library/libmbedcrypto.a "$prefix_dir/lib"

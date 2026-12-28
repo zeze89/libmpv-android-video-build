@@ -165,6 +165,15 @@ cpuflags=
 	--enable-decoder=pcm* \
 	--enable-decoder=dsd* \
 	--enable-decoder=dca \
+	--enable-decoder=truehd \
+	--enable-decoder=mlp \
+	--enable-decoder=vc1 \
+	--enable-decoder=amrnb \
+	--enable-decoder=amrwb \
+	--enable-decoder=adpcm_ms \
+	--enable-decoder=adpcm_ima_wav \
+	--enable-decoder=adpcm_ima_qt \
+	--enable-decoder=dvvideo \
 	\
 	--enable-decoder=ssa \
 	--enable-decoder=ass \
@@ -229,6 +238,7 @@ cpuflags=
 	--enable-demuxer=xwma \
 	--enable-demuxer=dsf \
 	--enable-demuxer=truehd \
+	--enable-demuxer=dv \
         --enable-demuxer=dts \
         --enable-demuxer=dtshd \
 	\
@@ -255,6 +265,8 @@ cpuflags=
 	--enable-parser=gsm \
 	--enable-parser=mpegaudio \
 	--enable-parser=tak \
+	--enable-parser=mlp \
+	--enable-parser=vc1 \
 	--enable-parser=vorbis \
  	--enable-parser=dca \
 	\
