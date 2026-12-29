@@ -1,0 +1,181 @@
+From 5b689b81f05390441191da47b504cbf131428ff3 Mon Sep 17 00:00:00 2001
+From: zeze89 <zeze89@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:42:27 +0300
+Subject: [PATCH] ad_lavc: join very short TrueHD/MLP frames
+
+At 48 kHz they have 40 samples each. 1200 frames per second through the audio chain and the player loop is expensive on slow devices. Join them to about 20 ms. Other codecs are unchanged.
+---
+ audio/decode/ad_lavc.c | 115 ++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 114 insertions(+), 1 deletion(-)
+
+diff --git a/audio/decode/ad_lavc.c b/audio/decode/ad_lavc.c
+index 08b789a..99af40a 100644
+--- a/audio/decode/ad_lavc.c
++++ b/audio/decode/ad_lavc.c
+@@ -20,6 +20,7 @@
+ #include <unistd.h>
+ #include <stdbool.h>
+ #include <assert.h>
++#include <math.h>
+ 
+ #include <libavcodec/avcodec.h>
+ #include <libavutil/opt.h>
+@@ -54,6 +55,14 @@ struct priv {
+     AVRational codec_timebase;
+     struct lavc_state state;
+ 
++    // Joining of very short frames (see receive_frame()).
++    bool join_frames;
++    struct mp_aframe_pool *join_pool;
++    struct mp_aframe *joined;   // being filled, or NULL
++    int joined_size;            // samples in it so far
++    int joined_capacity;
++    bool eof_pending;           // return EOF on the next call
++
+     struct mp_decoder public;
+ };
+ 
+@@ -153,6 +162,10 @@ static bool init(struct mp_filter *da, struct mp_codec_params *codec,
+ 
+     ctx->next_pts = MP_NOPTS_VALUE;
+ 
++    ctx->join_frames = lavc_codec->id == AV_CODEC_ID_TRUEHD ||
++                       lavc_codec->id == AV_CODEC_ID_MLP;
++    ctx->join_pool = mp_aframe_pool_create(ctx);
++
+     return true;
+ }
+ 
+@@ -160,6 +173,7 @@ static void destroy(struct mp_filter *da)
+ {
+     struct priv *ctx = da->priv;
+ 
++    TA_FREEP(&ctx->joined);
+     avcodec_free_context(&ctx->avctx);
+     av_frame_free(&ctx->avframe);
+     mp_free_av_packet(&ctx->avpkt);
+@@ -175,6 +189,8 @@ static void reset(struct mp_filter *da)
+     ctx->preroll_done = false;
+     ctx->next_pts = MP_NOPTS_VALUE;
+     ctx->state = (struct lavc_state){0};
++    TA_FREEP(&ctx->joined);
++    ctx->eof_pending = false;
+ }
+ 
+ static int send_packet(struct mp_filter *da, struct demux_packet *mpkt)
+@@ -196,7 +212,7 @@ static int send_packet(struct mp_filter *da, struct demux_packet *mpkt)
+     return ret;
+ }
+ 
+-static int receive_frame(struct mp_filter *da, struct mp_frame *out)
++static int receive_single_frame(struct mp_filter *da, struct mp_frame *out)
+ {
+     struct priv *priv = da->priv;
+     AVCodecContext *avctx = priv->avctx;
+@@ -276,6 +292,103 @@ static int receive_frame(struct mp_filter *da, struct mp_frame *out)
+     return ret;
+ }
+ 
++static struct mp_frame take_joined(struct priv *priv)
++{
++    struct mp_aframe *f = priv->joined;
++    priv->joined = NULL;
++    mp_aframe_set_size(f, priv->joined_size);
++    return MAKE_FRAME(MP_FRAME_AUDIO, f);
++}
++
++// Append the frame to priv->joined (creating it if needed). Does not take
++// ownership. Returns false if the frame does not continue the joined frame.
++static bool join_frame(struct priv *priv, struct mp_aframe *frame)
++{
++    int size = mp_aframe_get_size(frame);
++
++    if (!priv->joined) {
++        int capacity = mp_aframe_get_rate(frame) / 50 + size;
++        struct mp_aframe *f = mp_aframe_create();
++        mp_aframe_config_copy(f, frame);
++        if (mp_aframe_pool_allocate(priv->join_pool, f, capacity) < 0) {
++            talloc_free(f);
++            return false;
++        }
++        priv->joined = f;
++        priv->joined_size = 0;
++        priv->joined_capacity = capacity;
++    } else {
++        double pts = mp_aframe_get_pts(frame);
++        double start = mp_aframe_get_pts(priv->joined);
++        if ((pts == MP_NOPTS_VALUE) != (start == MP_NOPTS_VALUE))
++            return false;
++        // Matroska timestamps are rounded to 1 ms.
++        if (pts != MP_NOPTS_VALUE &&
++            fabs(start + priv->joined_size / mp_aframe_get_effective_rate(frame)
++                 - pts) > 0.005)
++            return false;
++    }
++
++    if (priv->joined_size + size > priv->joined_capacity ||
++        !mp_aframe_copy_samples(priv->joined, priv->joined_size, frame, 0, size))
++        return false;
++
++    priv->joined_size += size;
++    return true;
++}
++
++// TrueHD and MLP frames have only 40 samples at 48 kHz, i.e. there are 1200 of
++// them per second, and each one makes the whole audio chain and the player
++// loop run once. Join them to about 20 ms, so that slow devices keep up.
++static int receive_frame(struct mp_filter *da, struct mp_frame *out)
++{
++    struct priv *priv = da->priv;
++
++    if (!priv->join_frames)
++        return receive_single_frame(da, out);
++
++    if (priv->eof_pending) {
++        priv->eof_pending = false;
++        return AVERROR_EOF;
++    }
++
++    struct mp_frame frame = {0};
++    int ret = receive_single_frame(da, &frame);
++
++    if (!frame.type) {
++        // Return what is left before the EOF or the error.
++        if (priv->joined && ret < 0 && ret != AVERROR(EAGAIN)) {
++            *out = take_joined(priv);
++            priv->eof_pending = ret == AVERROR_EOF;
++        }
++        return ret;
++    }
++
++    struct mp_aframe *aframe = frame.data;
++    if (join_frame(priv, aframe)) {
++        talloc_free(aframe);
++        // If nothing is returned here, lavc_process() simply calls again.
++        if (priv->joined_size >= mp_aframe_get_rate(priv->joined) / 50)
++            *out = take_joined(priv);
++    } else if (priv->joined && priv->joined_size) {
++        // Format change or timestamp jump: start over with the new frame.
++        *out = take_joined(priv);
++        if (join_frame(priv, aframe)) {
++            talloc_free(aframe);
++        } else {
++            TA_FREEP(&priv->joined);
++            MP_ERR(da, "Could not join audio frame.\n");
++            talloc_free(aframe);
++        }
++    } else {
++        // Cannot be joined at all; pass it through.
++        TA_FREEP(&priv->joined);
++        *out = frame;
++    }
++
++    return ret;
++}
++
+ static void process(struct mp_filter *ad)
+ {
+     struct priv *priv = ad->priv;
+-- 
+2.53.0.windows.3
+
